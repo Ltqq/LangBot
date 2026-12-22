@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import copy
 import datetime
 import functools
 import hashlib
@@ -32,6 +33,7 @@ from langbot_plugin.api.definition.components.runner.runner import Runner
 from langbot_plugin.api.entities.builtin.runner import (
     InteractionAction,
     InteractionField,
+    InteractionNotSupportedError,
     InteractionOption,
     InteractionRequest,
     InteractionSubmission,
@@ -1389,6 +1391,16 @@ class _CodexAppServerClient:
         self.ctx = ctx
         self.operation_timeout = operation_timeout
         self.dynamic_tools = dynamic_tools
+        # Thread schemas persist, but dispatch must use this turn's grants even after a resume.
+        self.plugin_tools = {
+            tool.tool_name: tool
+            for tool in (dynamic_tools.ctx.resources.tools if dynamic_tools else [])
+            if tool.tool_type == "plugin"
+            and tool.parameters
+            and (not tool.operations or {"detail", "call"}.issubset(tool.operations))
+            and not tool.tool_name.startswith("langbot_")
+            and tool.tool_name != ASK_USER_QUESTION_TOOL["name"]
+        }
         self.timeout_scope: asyncio.Timeout | None = None
         self.items: dict[str, dict[str, typing.Any]] = {}
 
@@ -1526,6 +1538,7 @@ class _CodexAppServerClient:
 
     async def read_stdout(self) -> None:
         assert self.process.stdout is not None
+        error = NativeCliError("Codex app-server exited before completing the turn", code="codex.process_exited")
         try:
             while True:
                 line = await self.process.stdout.readline()
@@ -1534,8 +1547,11 @@ class _CodexAppServerClient:
                 text = line.decode("utf-8", errors="replace").strip()
                 if text:
                     await self.handle_line(text)
+        except NativeCliError as exc:
+            error = exc
+        except Exception as exc:
+            error = NativeCliError(f"Codex event handler failed: {type(exc).__name__}", code="codex.event_failed")
         finally:
-            error = NativeCliError("Codex app-server exited before completing the turn", code="codex.process_exited")
             for request_id, future in list(self.pending.items()):
                 if not future.done():
                     future.set_exception(error)
@@ -1576,6 +1592,19 @@ class _CodexAppServerClient:
 
     def thread_tools(self) -> list[dict[str, typing.Any]]:
         specs = [ASK_USER_QUESTION_TOOL]
+        capabilities = getattr(getattr(self.ctx, "delivery", None), "interactions", None)
+        if capabilities and capabilities.max_fields is not None:
+            if capabilities.max_fields == 0:
+                specs = []
+            else:
+                question = copy.deepcopy(ASK_USER_QUESTION_TOOL)
+                schema = question["inputSchema"]["properties"]["questions"]
+                schema["maxItems"] = min(schema["maxItems"], capabilities.max_fields)
+                question["description"] += (
+                    f" This chat supports at most {schema['maxItems']} question(s) per form. "
+                    "For more questions, ask them together in a normal text reply and wait."
+                )
+                specs = [question]
         if self.dynamic_tools is not None:
             tools = self.dynamic_tools.mcp_tools()
             # Codex persists the tool list at thread/start. Attachments can first arrive on a later turn.
@@ -1593,6 +1622,15 @@ class _CodexAppServerClient:
                         "name": tool["name"],
                         "description": tool["description"],
                         "inputSchema": tool["inputSchema"],
+                    }
+                )
+            for tool in self.plugin_tools.values():
+                specs.append(
+                    {
+                        "type": "function",
+                        "name": tool.tool_name,
+                        "description": tool.description or tool.tool_name,
+                        "inputSchema": tool.parameters,
                     }
                 )
         return specs
@@ -1639,7 +1677,11 @@ class _CodexAppServerClient:
                     await self.respond_error(request_id, f"unhandled dynamic tool: {params.get('tool')}")
                     return
                 # The SDK rechecks availability and permissions against the current run on every call.
-                result = await self.dynamic_tools.call_mcp_tool(params["tool"], params.get("arguments"))
+                name, arguments = params["tool"], params.get("arguments")
+                if name in self.plugin_tools:
+                    arguments = {"tool_name": name, "parameters": arguments or {}}
+                    name = "langbot_call_tool"
+                result = await self.dynamic_tools.call_mcp_tool(name, arguments)
                 items = []
                 for part in result["content"]:
                     if part["type"] == "image":
@@ -1655,7 +1697,21 @@ class _CodexAppServerClient:
             except NativeCliError as exc:
                 await self.respond_error(request_id, exc.message)
                 return
-            submission = await self._wait_for_user(request)
+            try:
+                submission = await self._wait_for_user(request)
+            except InteractionNotSupportedError:
+                # No question was delivered. Return a failed tool result, never a synthetic submission.
+                reason = (
+                    "This chat cannot display the form. No answer was received. "
+                    "Ask the questions in a normal text reply now and wait for the user's next message."
+                )
+                if method == "item/tool/call":
+                    await self.respond(
+                        request_id, {"success": False, "contentItems": [{"type": "inputText", "text": reason}]}
+                    )
+                else:
+                    await self.respond_error(request_id, reason)
+                return
             if method == "item/tool/call":
                 await self.respond(
                     request_id,
