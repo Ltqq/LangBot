@@ -331,8 +331,11 @@ spec:
         value: local
     - name: mcp-bridge-transport
       label:
-        en_US: MCP Bridge Transport
-        zh_Hans: MCP Bridge 传输
+        en_US: LangBot Tool Transport
+        zh_Hans: LangBot 工具接入方式
+      description:
+        en_US: Dynamic tools use the local app-server directly without MCP approvals. Only enable for trusted tools. Start a new conversation after switching.
+        zh_Hans: 动态工具由本地 app-server 直接调用，不经过 MCP 确认。仅对可信工具启用，切换后请新建会话。
       type: select
       required: false
       default: auto
@@ -349,6 +352,10 @@ spec:
           label:
             en_US: HTTP
             zh_Hans: HTTP
+        - name: dynamic
+          label:
+            en_US: Codex dynamic tools (local)
+            zh_Hans: Codex 动态工具（本地）
       show_if:
         field: advanced-settings
         operator: eq

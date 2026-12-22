@@ -764,6 +764,9 @@ class NativeCodexRunner(Runner):
         location = str(data.get("location", "local") or "local").strip()
         if location not in SUPPORTED_LOCATIONS:
             raise NativeCliError("location must be local, remote-ssh, or daemon", code="codex.config_invalid")
+        transport = str(data.get("mcp-bridge-transport", "auto") or "auto").strip()
+        if transport == "dynamic" and location != "local":
+            raise NativeCliError("Dynamic tools require location=local", code="codex.config_invalid")
         workspace = str(data.get("workspace") or "").strip()
         workspace = local_workspace(workspace) if location == "local" else workspace or os.getcwd()
         ssh_target = str(data.get("ssh-target") or data.get("ssh_target") or "").strip()
@@ -814,7 +817,7 @@ class NativeCodexRunner(Runner):
             "sandbox_mode": None if sandbox_mode == "inherit" else sandbox_mode,
             "langbot_assets_enabled": _to_bool(data.get("langbot-assets-enabled"), True),
             "local_output_files": data.get("local-output-files-enabled", True) is True,
-            "mcp_bridge_transport": str(data.get("mcp-bridge-transport", "auto") or "auto").strip(),
+            "mcp_bridge_transport": transport,
             "mcp_servers": _parse_json_list(data.get("mcp-servers-json"), label="mcp-servers-json"),
             "daemon_hub": agent_runtime_daemon_config_from_plugin_config(
                 self.get_plugin_config(),
@@ -856,15 +859,19 @@ class NativeCodexRunner(Runner):
     def _argv(self, config: dict[str, typing.Any]) -> list[str]:
         return [*_parse_args(config["command"]), "app-server", "--listen", "stdio://", *config["args"]]
 
-    def _mcp_access(self, ctx: RunnerContext, config: dict[str, typing.Any]) -> AgentRunMCPAccess | None:
+    def _tool_access(
+        self, ctx: RunnerContext, config: dict[str, typing.Any]
+    ) -> tuple[AgentRunMCPAccess | None, AgentRunExternalTools | None]:
         if not config["langbot_assets_enabled"]:
-            return None
+            return None, None
         api = self.get_run_api(ctx)
         tools = {}
         if outputs := config.get("_local_outputs"):
             from langbot_plugin.api.agent_tools.local_outputs import LocalOutputTools
 
             tools["tools"] = LocalOutputTools(api, ctx, outputs)
+        if config["mcp_bridge_transport"] == "dynamic":
+            return None, tools.get("tools") or AgentRunExternalTools(api, ctx)
         access = AgentRunMCPAccess(
             api,
             ctx,
@@ -876,7 +883,7 @@ class NativeCodexRunner(Runner):
             **tools,
         )
         access.start()
-        return access
+        return access, None
 
     async def manage_session(self, ctx, request):
         """The SDK dispatches this separately from ordinary prompts."""
@@ -1057,8 +1064,9 @@ class NativeCodexRunner(Runner):
         *,
         approval_grant: dict[str, str] | None = None,
     ) -> typing.AsyncGenerator[RunnerResult, None]:
-        access = self._mcp_access(ctx, config)
+        access, dynamic_tools = self._tool_access(ctx, config)
         outputs = config.get("_local_outputs")
+        run_home = None
         try:
             mcp_servers = _mcp_servers_config(
                 [access.server_config] if access and access.server_config else [], config["mcp_servers"]
@@ -1105,6 +1113,7 @@ class NativeCodexRunner(Runner):
                         and not config["args"]
                     ),
                 )
+                run_home = Path(env["CODEX_HOME"])
             async with contextlib.aclosing(
                 _run_cli_process(
                     ctx,
@@ -1124,6 +1133,7 @@ class NativeCodexRunner(Runner):
                     session_prompt=config["session_prompt"],
                     model=config["model"],
                     reasoning_effort=config["reasoning_effort"],
+                    dynamic_tools=dynamic_tools,
                     has_registered_outputs=(lambda: bool(outputs.registered)) if outputs is not None else None,
                 )
             ) as event_stream:
@@ -1132,6 +1142,9 @@ class NativeCodexRunner(Runner):
         finally:
             if access is not None:
                 access.stop()
+            # A copied sessions directory may contain the only rollout on systems without symlinks.
+            if run_home is not None and (run_home / "sessions").is_symlink():
+                await asyncio.to_thread(shutil.rmtree, run_home, ignore_errors=True)
 
     async def _run_daemon(
         self,
@@ -1285,6 +1298,7 @@ async def _run_cli_process(
     desktop_home: Path | None = None,
     desktop_command: tuple[str, str] | None = None,
     desktop_queue: bool = False,
+    dynamic_tools: AgentRunExternalTools | None = None,
 ) -> typing.AsyncGenerator[RunnerResult, None]:
     try:
         async with contextlib.aclosing(
@@ -1310,6 +1324,7 @@ async def _run_cli_process(
                 desktop_home=desktop_home,
                 desktop_command=desktop_command,
                 desktop_queue=desktop_queue,
+                dynamic_tools=dynamic_tools,
             )
         ) as event_stream:
             async for event in event_stream:
@@ -1354,6 +1369,7 @@ class _CodexAppServerClient:
         approval_policy: str | None,
         ctx: RunnerContext | None = None,
         operation_timeout: float = 120,
+        dynamic_tools: AgentRunExternalTools | None = None,
     ) -> None:
         self.process = process
         self.streaming = streaming
@@ -1372,6 +1388,7 @@ class _CodexAppServerClient:
         self.approval_policy = approval_policy
         self.ctx = ctx
         self.operation_timeout = operation_timeout
+        self.dynamic_tools = dynamic_tools
         self.timeout_scope: asyncio.Timeout | None = None
         self.items: dict[str, dict[str, typing.Any]] = {}
 
@@ -1488,7 +1505,7 @@ class _CodexAppServerClient:
                 "includeApplyPatchTool": None,
                 "experimentalRawEvents": False,
                 "persistExtendedHistory": True,
-                "dynamicTools": [ASK_USER_QUESTION_TOOL],
+                "dynamicTools": self.thread_tools(),
             },
         )
         thread_id = _extract_thread_id(result)
@@ -1557,6 +1574,29 @@ class _CodexAppServerClient:
             return
         future.set_result(raw.get("result"))
 
+    def thread_tools(self) -> list[dict[str, typing.Any]]:
+        specs = [ASK_USER_QUESTION_TOOL]
+        if self.dynamic_tools is not None:
+            tools = self.dynamic_tools.mcp_tools()
+            # Codex persists the tool list at thread/start. Attachments can first arrive on a later turn.
+            ctx = self.dynamic_tools.ctx
+            if ctx.context.available_apis.input_attachments and not ctx.input.attachments:
+                tools.extend(
+                    tool
+                    for tool in self.dynamic_tools.mcp_tools(include_unavailable=True)
+                    if tool["name"] == "langbot_read_input_attachment"
+                )
+            for tool in tools:
+                specs.append(
+                    {
+                        "type": "function",
+                        "name": tool["name"],
+                        "description": tool["description"],
+                        "inputSchema": tool["inputSchema"],
+                    }
+                )
+        return specs
+
     async def handle_server_request(self, raw: dict[str, typing.Any]) -> None:
         request_id = raw.get("id")
         method = str(raw.get("method") or "")
@@ -1595,7 +1635,20 @@ class _CodexAppServerClient:
             if not isinstance(params, dict):
                 params = {}
             if method == "item/tool/call" and str(params.get("tool") or "") != "ask_user_question":
-                await self.respond_error(request_id, f"unhandled dynamic tool: {params.get('tool')}")
+                if self.dynamic_tools is None:
+                    await self.respond_error(request_id, f"unhandled dynamic tool: {params.get('tool')}")
+                    return
+                # The SDK rechecks availability and permissions against the current run on every call.
+                result = await self.dynamic_tools.call_mcp_tool(params["tool"], params.get("arguments"))
+                items = []
+                for part in result["content"]:
+                    if part["type"] == "image":
+                        uri = f"data:{part['mimeType']};base64,{part['data']}"
+                        items.append({"type": "inputImage", "imageUrl": uri})
+                    else:
+                        text = part["text"] if part["type"] == "text" else json.dumps(part, ensure_ascii=False)
+                        items.append({"type": "inputText", "text": text})
+                await self.respond(request_id, {"success": not result.get("isError"), "contentItems": items})
                 return
             try:
                 request, _ = _interaction_from_codex_request(method, params)
@@ -1693,6 +1746,16 @@ class _CodexAppServerClient:
         if item_id:
             self.items[item_id] = dict(item)
         item_type = str(item.get("type") or "")
+        # Some providers omit message phases. Text before a tool call is progress, not the answer.
+        if method == "item/started" and item_type in {
+            "mcpToolCall",
+            "dynamicToolCall",
+            "commandExecution",
+            "fileChange",
+            "webSearch",
+            "collabAgentToolCall",
+        }:
+            self.final_parts.clear()
         if method == "item/completed" and item_type == "agentMessage":
             if item_id and item_id in self.seen_agent_message_item_ids:
                 return
@@ -1803,6 +1866,7 @@ async def _run_cli_process_events(
     desktop_home: Path | None = None,
     desktop_command: tuple[str, str] | None = None,
     desktop_queue: bool = False,
+    dynamic_tools: AgentRunExternalTools | None = None,
 ) -> typing.AsyncGenerator[dict[str, typing.Any], None]:
     try:
         process = await asyncio.create_subprocess_exec(
@@ -1832,6 +1896,7 @@ async def _run_cli_process_events(
         approval_policy=approval_policy,
         ctx=ctx,
         operation_timeout=timeout,
+        dynamic_tools=dynamic_tools,
     )
     reader_task = asyncio.create_task(client.read_stdout())
     stderr_task = asyncio.create_task(process.stderr.read())
